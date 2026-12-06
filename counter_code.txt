@@ -1,0 +1,933 @@
+﻿=== C:\Users\Asus\appcarinderia\CarinderiaCounter\app\src\main\java\ph\carinderia\counter\capture\IncomingMessage.kt ===
+package ph.carinderia.counter.capture
+import ph.carinderia.counter.data.MessageSource
+import java.nio.ByteBuffer
+import java.security.MessageDigest
+import java.util.Base64
+
+data class IncomingMessage(val sender: String, val senderKey: String, val body: String,
+    val source: MessageSource, val timestamp: Long, val fingerprint: String,
+    val retentionMs: Long = 7L * 24 * 60 * 60 * 1000)
+
+internal fun fingerprint(vararg fields: String): String {
+    val digest = MessageDigest.getInstance("SHA-256")
+    for (field in fields) {
+        val bytes = field.toByteArray(Charsets.UTF_8)
+        digest.update(ByteBuffer.allocate(4).putInt(bytes.size).array())
+        digest.update(bytes)
+    }
+    return Base64.getEncoder().encodeToString(digest.digest())
+}
+=== C:\Users\Asus\appcarinderia\CarinderiaCounter\app\src\main\java\ph\carinderia\counter\capture\MessengerNotificationListener.kt ===
+package ph.carinderia.counter.capture
+
+import android.content.ComponentName
+import android.service.notification.NotificationListenerService
+import android.service.notification.StatusBarNotification
+import kotlinx.coroutines.*
+import kotlinx.coroutines.channels.Channel
+import ph.carinderia.counter.CounterApplication
+
+class MessengerNotificationListener : NotificationListenerService() {
+    private val app get() = application as CounterApplication
+    private val packages = setOf("com.facebook.orca", "com.facebook.mlite")
+    private val parser = MessengerNotificationParser()
+    private val events = Channel<Pair<StatusBarNotification, Boolean>>(Channel.UNLIMITED)
+
+    override fun onCreate() {
+        super.onCreate()
+        app.scope.launch(Dispatchers.IO) {
+            for ((event, posted) in events) {
+                try {
+                    if (posted) {
+                        val messages = parser.parse(event)
+                        messages.forEach { app.repository.capture(it) }
+                        if (messages.isNotEmpty() && app.captureIssue.value?.startsWith("Messenger") == true) {
+                            app.captureIssue.value = null
+                        }
+                        if (parser.hiddenPreview) app.captureIssue.value = "Messenger preview unavailable. Check message previews in Messenger."
+                    } else parser.remove(event.key)
+                } catch (e: Exception) {
+                    app.captureIssue.value = "Messenger capture failed. Check the conversation in Messenger."
+                }
+            }
+        }
+    }
+    override fun onListenerConnected() { app.listenerConnected.value = true }
+    override fun onListenerDisconnected() {
+        app.listenerConnected.value = false
+        try {
+            requestRebind(ComponentName(this, MessengerNotificationListener::class.java))
+        } catch (_: SecurityException) {
+            app.captureIssue.value = "Messenger access was revoked. Open setup to reconnect."
+        }
+    }
+    override fun onNotificationPosted(sbn: StatusBarNotification) {
+        if (sbn.packageName in packages) events.trySend(sbn to true)
+    }
+    override fun onNotificationRemoved(sbn: StatusBarNotification) {
+        if (sbn.packageName in packages) events.trySend(sbn to false)
+    }
+    override fun onDestroy() {
+        events.close()
+        app.listenerConnected.value = false
+        super.onDestroy()
+    }
+}
+=== C:\Users\Asus\appcarinderia\CarinderiaCounter\app\src\main\java\ph\carinderia\counter\capture\MessengerNotificationParser.kt ===
+package ph.carinderia.counter.capture
+
+import android.app.Notification
+import android.service.notification.StatusBarNotification
+import androidx.core.app.NotificationCompat
+import ph.carinderia.counter.data.MessageSource
+
+class MessengerNotificationParser {
+    private val snapshots = object : LinkedHashMap<String, Set<String>>(64, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Set<String>>?): Boolean = size > 256
+    }
+    private val placeholders = setOf("new message", "you have a new message", "content hidden",
+        "notification content hidden", "message content hidden")
+    var hiddenPreview = false
+        private set
+
+    fun remove(key: String) { snapshots.remove(key) }
+
+    fun parse(event: StatusBarNotification): List<IncomingMessage> {
+        hiddenPreview = false
+        val n = event.notification
+        if (n.flags and Notification.FLAG_GROUP_SUMMARY != 0) return emptyList()
+        val extras = n.extras
+        val title = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString().orEmpty()
+        val body = listOf(Notification.EXTRA_BIG_TEXT, Notification.EXTRA_TEXT)
+            .firstNotNullOfOrNull { extras.getCharSequence(it)?.toString()?.takeIf(String::isNotBlank) }.orEmpty()
+        val conversation = n.shortcutId ?: event.key
+        val style = NotificationCompat.MessagingStyle.extractMessagingStyleFromNotification(n)
+        if (style != null && style.messages.isNotEmpty()) {
+            val previous = snapshots[event.key]
+            val current = mutableSetOf<String>()
+            val accepted = mutableListOf<IncomingMessage>()
+            style.messages.forEachIndexed { index, entry ->
+                val person = entry.person ?: return@forEachIndexed
+                val self = style.user
+                if (person == self) return@forEachIndexed
+                val text = entry.text?.toString().orEmpty()
+                if (text.isBlank()) return@forEachIndexed
+                val name = person.name?.toString()?.takeIf(String::isNotBlank) ?: title.ifBlank { "Unknown sender" }
+                val senderKey = person.key ?: person.uri ?: name
+                val key = fingerprint(event.packageName, conversation, senderKey, entry.timestamp.toString(), text)
+                current.add(key)
+                if (previous == null && index != style.messages.lastIndex || previous?.contains(key) == true) return@forEachIndexed
+                val hasTime = entry.timestamp > 0
+                accepted += IncomingMessage(name, senderKey, text, MessageSource.MESSENGER,
+                    if (hasTime) entry.timestamp else event.postTime, key, if (hasTime) 604800000L else 5000L)
+            }
+            snapshots[event.key] = current
+            return accepted
+        }
+        val statusTitle = title.trim().equals("Chat heads active", true)
+        val appTitle = title.isBlank() || title.trim().equals("Messenger", true) || title.trim().equals("Messenger Lite", true)
+        val statusBody = body.trim().equals("Chat heads active", true)
+        if ((statusTitle || statusBody && (appTitle || event.isOngoing)) && n.category != Notification.CATEGORY_MESSAGE) return emptyList()
+        if (event.isOngoing || n.category in setOf(Notification.CATEGORY_CALL, Notification.CATEGORY_SERVICE,
+                Notification.CATEGORY_PROGRESS, Notification.CATEGORY_TRANSPORT)) return emptyList()
+        if (body.isBlank() || body.trim().lowercase() in placeholders) {
+            hiddenPreview = true
+            return emptyList()
+        }
+        val sender = title.ifBlank { "Unknown sender" }
+        return listOf(IncomingMessage(sender, conversation, body, MessageSource.MESSENGER, event.postTime,
+            fingerprint(event.packageName, conversation, sender, body), 5000L))
+    }
+}
+=== C:\Users\Asus\appcarinderia\CarinderiaCounter\app\src\main\java\ph\carinderia\counter\capture\SmsContactLookup.kt ===
+package ph.carinderia.counter.capture
+
+import android.Manifest
+import android.content.Context
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.CancellationSignal
+import android.os.Handler
+import android.os.Looper
+import android.provider.ContactsContract.PhoneLookup
+import android.telephony.PhoneNumberUtils
+
+object SmsContactLookup {
+    fun key(address: String): String {
+        if (!address.matches(Regex("[+0-9() .-]+"))) return address
+        return PhoneNumberUtils.formatNumberToE164(address, "PH") ?: PhoneNumberUtils.normalizeNumber(address)
+    }
+
+    fun displayName(context: Context, address: String): String {
+        if (context.checkSelfPermission(Manifest.permission.READ_CONTACTS) != PackageManager.PERMISSION_GRANTED) return address
+        val cancel = CancellationSignal()
+        val handler = Handler(Looper.getMainLooper())
+        val expire = Runnable { cancel.cancel() }
+        handler.postDelayed(expire, 900)
+        return try {
+            for (number in listOf(address, key(address)).distinct()) {
+                val uri = Uri.withAppendedPath(PhoneLookup.CONTENT_FILTER_URI, Uri.encode(number))
+                val name = context.contentResolver.query(uri, arrayOf(PhoneLookup.DISPLAY_NAME),
+                    null, null, null, cancel)?.use { if (it.moveToFirst()) it.getString(0) else null }
+                if (!name.isNullOrBlank()) return name
+            }
+            address
+        } catch (_: RuntimeException) { address }
+        finally { handler.removeCallbacks(expire) }
+    }
+}
+=== C:\Users\Asus\appcarinderia\CarinderiaCounter\app\src\main\java\ph\carinderia\counter\capture\SmsReceiver.kt ===
+package ph.carinderia.counter.capture
+
+import android.content.*
+import android.provider.Telephony
+import android.telephony.SubscriptionManager
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import ph.carinderia.counter.CounterApplication
+import ph.carinderia.counter.data.MessageSource
+import java.util.Base64
+
+class SmsReceiver : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent) {
+        if (intent.action != Telephony.Sms.Intents.SMS_RECEIVED_ACTION) return
+        val app = context.applicationContext as CounterApplication
+        val pending = goAsync()
+        app.scope.launch(Dispatchers.IO) {
+            try {
+                val parts = Telephony.Sms.Intents.getMessagesFromIntent(intent) ?: return@launch
+                val pdus = intent.extras?.get("pdus") as? Array<*> ?: return@launch
+                if (parts.isEmpty() || parts.size != pdus.size || parts.any { it?.messageBody == null }) return@launch
+                val address = parts.first().originatingAddress ?: "Unknown sender"
+                if (parts.any { (it.originatingAddress ?: "Unknown sender") != address }) return@launch
+                val body = parts.joinToString("") { it.messageBody }
+                if (body.isBlank()) return@launch
+                val sub = intent.extras?.let { it.get(SubscriptionManager.EXTRA_SUBSCRIPTION_INDEX) ?: it.get("subscription") }
+                val encoded = pdus.map { Base64.getEncoder().encodeToString(it as? ByteArray ?: return@launch) }
+                val time = parts.first().timestampMillis.takeIf { it > 0 } ?: System.currentTimeMillis()
+                app.repository.capture(IncomingMessage(SmsContactLookup.displayName(app, address), SmsContactLookup.key(address),
+                    body, MessageSource.SMS, time, fingerprint("sms", sub.toString(), *encoded.toTypedArray())))
+                if (app.captureIssue.value?.startsWith("SMS capture") == true) app.captureIssue.value = null
+            } catch (e: Exception) {
+                app.captureIssue.value = "SMS capture failed. Check the phoneâ€™s Messages app."
+            } finally { pending.finish() }
+        }
+    }
+}
+=== C:\Users\Asus\appcarinderia\CarinderiaCounter\app\src\main\java\ph\carinderia\counter\data\AppDatabase.kt ===
+package ph.carinderia.counter.data
+import androidx.room.*
+@Database(entities = [OrderMessageEntity::class, CaptureReceiptEntity::class, VoiceJobEntity::class,
+    CounterSettingsEntity::class], version = 1, exportSchema = true)
+@TypeConverters(RoomConverters::class)
+abstract class AppDatabase : RoomDatabase() {
+    abstract fun orders(): OrderDao
+    abstract fun receipts(): CaptureReceiptDao
+    abstract fun jobs(): VoiceJobDao
+    abstract fun settings(): CounterSettingsDao
+}
+=== C:\Users\Asus\appcarinderia\CarinderiaCounter\app\src\main\java\ph\carinderia\counter\data\CaptureReceiptDao.kt ===
+package ph.carinderia.counter.data
+import androidx.room.*
+@Dao interface CaptureReceiptDao {
+    @Query("DELETE FROM capture_receipts WHERE expiresAt <= :now") suspend fun prune(now: Long)
+    @Insert(onConflict = OnConflictStrategy.IGNORE) suspend fun reserve(receipt: CaptureReceiptEntity): Long
+}
+=== C:\Users\Asus\appcarinderia\CarinderiaCounter\app\src\main\java\ph\carinderia\counter\data\CaptureReceiptEntity.kt ===
+package ph.carinderia.counter.data
+import androidx.room.*
+@Entity(tableName = "capture_receipts", indices = [Index("expiresAt")])
+data class CaptureReceiptEntity(@PrimaryKey val fingerprint: String, val expiresAt: Long)
+=== C:\Users\Asus\appcarinderia\CarinderiaCounter\app\src\main\java\ph\carinderia\counter\data\CounterSettingsDao.kt ===
+package ph.carinderia.counter.data
+import androidx.room.*
+import kotlinx.coroutines.flow.Flow
+@Dao interface CounterSettingsDao {
+    @Query("SELECT EXISTS(SELECT 1 FROM counter_settings WHERE id=1 AND isMuted=1)")
+    fun observeMuted(): Flow<Boolean>
+    @Query("SELECT EXISTS(SELECT 1 FROM counter_settings WHERE id=1 AND isMuted=1)")
+    suspend fun muted(): Boolean
+    @Upsert suspend fun save(settings: CounterSettingsEntity)
+}
+=== C:\Users\Asus\appcarinderia\CarinderiaCounter\app\src\main\java\ph\carinderia\counter\data\CounterSettingsEntity.kt ===
+package ph.carinderia.counter.data
+import androidx.room.*
+@Entity(tableName = "counter_settings")
+data class CounterSettingsEntity(@PrimaryKey val id: Int = 1, val isMuted: Boolean = false)
+=== C:\Users\Asus\appcarinderia\CarinderiaCounter\app\src\main\java\ph\carinderia\counter\data\OrderDao.kt ===
+package ph.carinderia.counter.data
+
+import androidx.room.*
+import kotlinx.coroutines.flow.Flow
+
+@Dao
+interface OrderDao {
+    @Query("""SELECT id, sender_name AS senderName, substr(message_text,1,160) AS preview,
+        source, timestamp, is_read AS isRead, status, is_test AS isTest
+        FROM orders ORDER BY timestamp DESC, id DESC""")
+    fun observeNewestFirst(): Flow<List<OrderListItem>>
+    @Query("SELECT * FROM orders WHERE id=:id") fun observeById(id: Long): Flow<OrderMessageEntity?>
+    @Insert suspend fun insert(order: OrderMessageEntity): Long
+    @Query("SELECT EXISTS(SELECT 1 FROM orders WHERE id=:id)") suspend fun exists(id: Long): Boolean
+    @Query("UPDATE orders SET is_read=1 WHERE id=:id AND is_read=0") suspend fun markRead(id: Long): Int
+    @Query("UPDATE orders SET status=:next WHERE id=:id AND status=:expected")
+    suspend fun transitionStatus(id: Long, expected: OrderStatus, next: OrderStatus): Int
+    @Query("DELETE FROM orders WHERE id=:id") suspend fun deleteById(id: Long): Int
+}
+=== C:\Users\Asus\appcarinderia\CarinderiaCounter\app\src\main\java\ph\carinderia\counter\data\OrderMessageEntity.kt ===
+package ph.carinderia.counter.data
+
+import androidx.room.*
+
+enum class MessageSource { SMS, MESSENGER }
+enum class OrderStatus { NEW, PREPARING, DONE }
+
+@Entity(tableName = "orders", indices = [Index(value = ["timestamp", "id"])])
+data class OrderMessageEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    @ColumnInfo(name = "sender_name") val senderName: String,
+    @ColumnInfo(name = "sender_key") val senderKey: String,
+    @ColumnInfo(name = "message_text") val messageText: String,
+    val source: MessageSource,
+    val timestamp: Long,
+    @ColumnInfo(name = "is_read", defaultValue = "0") val isRead: Boolean = false,
+    @ColumnInfo(defaultValue = "'NEW'") val status: OrderStatus = OrderStatus.NEW,
+    @ColumnInfo(name = "is_test", defaultValue = "0") val isTest: Boolean = false
+)
+
+data class OrderListItem(val id: Long, val senderName: String, val preview: String,
+    val source: MessageSource, val timestamp: Long, val isRead: Boolean,
+    val status: OrderStatus, val isTest: Boolean)
+=== C:\Users\Asus\appcarinderia\CarinderiaCounter\app\src\main\java\ph\carinderia\counter\data\OrderRepository.kt ===
+package ph.carinderia.counter.data
+import androidx.room.withTransaction
+import ph.carinderia.counter.capture.IncomingMessage
+import java.util.UUID
+
+class OrderRepository(private val db: AppDatabase) {
+    val orders = db.orders()
+    val settings = db.settings()
+    val jobs = db.jobs()
+
+    suspend fun capture(message: IncomingMessage, test: Boolean = false): Long? = db.withTransaction {
+        val now = System.currentTimeMillis()
+        db.receipts().prune(now)
+        val receipt = CaptureReceiptEntity(message.fingerprint, now + message.retentionMs)
+        if (db.receipts().reserve(receipt) == -1L) return@withTransaction null
+        val id = orders.insert(OrderMessageEntity(senderName = message.sender, senderKey = message.senderKey,
+            messageText = message.body, source = message.source, timestamp = message.timestamp, isTest = test))
+        if (!settings.muted()) jobs.save(VoiceJobEntity(id, now))
+        id
+    }
+
+    suspend fun testOrder() = capture(IncomingMessage("Aling Nena", "test", "Dalawang adobo at tatlong kanin po. Pakihiwalay ang sabaw. Salamat!",
+        MessageSource.SMS, System.currentTimeMillis(), UUID.randomUUID().toString()), test = true)
+
+    suspend fun setMuted(muted: Boolean) = db.withTransaction {
+        settings.save(CounterSettingsEntity(isMuted = muted))
+        if (muted) jobs.clear()
+    }
+    suspend fun replay(id: Long) = db.withTransaction {
+        if (settings.muted() || !orders.exists(id)) return@withTransaction
+        val prior = jobs.get(id)
+        if (prior?.state == "PLAYING") jobs.save(prior.copy(repeatRequested = true))
+        else jobs.save(VoiceJobEntity(id, System.currentTimeMillis()))
+    }
+    suspend fun complete(ticket: VoiceTicket, success: Boolean) = db.withTransaction {
+        val job = jobs.get(ticket.orderId) ?: return@withTransaction
+        if (job.token != ticket.token) return@withTransaction
+        when {
+            job.repeatRequested -> jobs.save(VoiceJobEntity(job.orderId, System.currentTimeMillis()))
+            success -> jobs.finish(job.token)
+            else -> jobs.save(job.copy(state = "FAILED"))
+        }
+    }
+    suspend fun advance(order: OrderMessageEntity, next: OrderStatus) {
+        if (next == OrderStatus.DONE && order.status != OrderStatus.DONE ||
+            next == OrderStatus.PREPARING && order.status == OrderStatus.NEW) {
+            orders.transitionStatus(order.id, order.status, next)
+        }
+    }
+}
+=== C:\Users\Asus\appcarinderia\CarinderiaCounter\app\src\main\java\ph\carinderia\counter\data\RoomConverters.kt ===
+package ph.carinderia.counter.data
+
+import androidx.room.TypeConverter
+
+class RoomConverters {
+    @TypeConverter fun sourceName(value: MessageSource): String = value.name
+    @TypeConverter fun source(value: String): MessageSource = MessageSource.valueOf(value)
+    @TypeConverter fun statusName(value: OrderStatus): String = value.name
+    @TypeConverter fun status(value: String): OrderStatus = OrderStatus.valueOf(value)
+}
+=== C:\Users\Asus\appcarinderia\CarinderiaCounter\app\src\main\java\ph\carinderia\counter\data\VoiceJobDao.kt ===
+package ph.carinderia.counter.data
+import androidx.room.*
+import kotlinx.coroutines.flow.Flow
+@Dao interface VoiceJobDao {
+    @Query("""SELECT j.orderId, j.token, o.sender_name AS sender, o.message_text AS body
+        FROM voice_jobs j JOIN orders o ON o.id=j.orderId
+        WHERE j.state IN ('PENDING','PLAYING')
+        ORDER BY CASE j.state WHEN 'PLAYING' THEN 0 ELSE 1 END, j.queuedAt, j.orderId LIMIT 1""")
+    fun observeNext(): Flow<VoiceTicket?>
+    @Upsert suspend fun save(job: VoiceJobEntity)
+    @Query("SELECT * FROM voice_jobs WHERE orderId=:id") suspend fun get(id: Long): VoiceJobEntity?
+    @Query("UPDATE voice_jobs SET state='PLAYING' WHERE token=:token AND state='PENDING'")
+    suspend fun claim(token: String): Int
+    @Query("UPDATE voice_jobs SET state='PENDING' WHERE state='PLAYING'") suspend fun recover()
+    @Query("DELETE FROM voice_jobs WHERE token=:token") suspend fun finish(token: String)
+    @Query("DELETE FROM voice_jobs") suspend fun clear()
+}
+=== C:\Users\Asus\appcarinderia\CarinderiaCounter\app\src\main\java\ph\carinderia\counter\data\VoiceJobEntity.kt ===
+package ph.carinderia.counter.data
+import androidx.room.*
+import java.util.UUID
+@Entity(tableName = "voice_jobs", foreignKeys = [ForeignKey(entity = OrderMessageEntity::class,
+    parentColumns = ["id"], childColumns = ["orderId"], onDelete = ForeignKey.CASCADE)])
+data class VoiceJobEntity(@PrimaryKey val orderId: Long, val queuedAt: Long,
+    val token: String = UUID.randomUUID().toString(), val state: String = "PENDING",
+    val repeatRequested: Boolean = false)
+data class VoiceTicket(val orderId: Long, val token: String, val sender: String, val body: String)
+=== C:\Users\Asus\appcarinderia\CarinderiaCounter\app\src\main\java\ph\carinderia\counter\speech\OrderTtsManager.kt ===
+package ph.carinderia.counter.speech
+
+import android.content.Context
+import android.media.AudioAttributes
+import android.os.Handler
+import android.os.Looper
+import android.speech.tts.*
+import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.*
+import ph.carinderia.counter.data.*
+import java.util.Locale
+import java.util.UUID
+import kotlin.coroutines.resume
+
+class OrderTtsManager(private val context: Context, private val repository: OrderRepository) {
+    private var engine: TextToSpeech? = null
+    private val main = Handler(Looper.getMainLooper())
+    val issue = MutableStateFlow<String?>(null)
+
+    fun start(scope: CoroutineScope) {
+        scope.launch {
+            repository.jobs.recover()
+            repository.jobs.observeNext().distinctUntilChanged().collectLatest { ticket ->
+                if (ticket == null || repository.jobs.claim(ticket.token) == 0) return@collectLatest
+                val success = try {
+                    val tts = engine ?: withTimeoutOrNull(9000) { initialize() }
+                    if (tts == null) false else {
+                        val phrase = "Hoy, may order ka. Galing kay ${ticket.sender}. ${ticket.body}"
+                        chunks(phrase).all { part ->
+                            withTimeoutOrNull(30000L + part.length * 350L) { speakPart(tts, part) } == true
+                        }
+                    }
+                } catch (e: CancellationException) { throw e }
+                catch (_: RuntimeException) { false }
+                if (!success) {
+                    engine?.shutdown()
+                    engine = null
+                }
+                issue.value = if (success) null else "Voice unavailable. Check installed offline speech data and media volume, then replay."
+                repository.complete(ticket, success)
+            }
+        }
+    }
+
+    private suspend fun initialize(): TextToSpeech? = suspendCancellableCoroutine { ready ->
+        var created: TextToSpeech? = null
+        created = TextToSpeech(context) { status ->
+            main.post {
+                val tts = created
+                if (!ready.isActive) tts?.shutdown()
+                else if (tts != null && status == TextToSpeech.SUCCESS && selectVoice(tts)) {
+                    engine = tts
+                    ready.resume(tts)
+                } else {
+                    tts?.shutdown()
+                    ready.resume(null)
+                }
+            }
+        }
+        ready.invokeOnCancellation { main.post { created?.shutdown() } }
+    }
+
+    private fun selectVoice(tts: TextToSpeech): Boolean = runCatching {
+        val local = tts.voices.orEmpty().filter {
+            !it.isNetworkConnectionRequired && TextToSpeech.Engine.KEY_FEATURE_NOT_INSTALLED !in it.features.orEmpty()
+        }.sortedByDescending { it.quality }
+        val preferred = Locale.forLanguageTag("fil-PH")
+        val defaults = listOfNotNull(tts.defaultVoice?.locale, Locale.getDefault())
+        val candidates = buildList<Voice> {
+            addAll(local.filter { it.locale == preferred })
+            addAll(local.filter { it.locale.language == preferred.language })
+            for (locale in defaults) {
+                addAll(local.filter { it.locale == locale })
+                addAll(local.filter { it.locale.language == locale.language })
+            }
+        }.distinct()
+        tts.setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA)
+            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
+        candidates.any { tts.setVoice(it) == TextToSpeech.SUCCESS }
+    }.getOrDefault(false)
+
+    private fun chunks(text: String) = sequence {
+        val limit = minOf(TextToSpeech.getMaxSpeechInputLength(), 600)
+        var start = 0
+        while (start < text.length) {
+            var end = minOf(text.length, start + limit)
+            if (end < text.length) {
+                val split = text.lastIndexOfAny(charArrayOf('.', '!', '?', '\n', ' '), end - 1)
+                if (split > start) end = split + 1
+                else if (text[end - 1].isHighSurrogate()) end--
+            }
+            yield(text.substring(start, end))
+            start = end
+        }
+    }
+
+    private suspend fun speakPart(tts: TextToSpeech, part: String): Boolean =
+        suspendCancellableCoroutine { waiting ->
+            val id = UUID.randomUUID().toString()
+            fun finish(utterance: String?, success: Boolean) {
+                if (utterance == id) main.post { if (waiting.isActive) waiting.resume(success) }
+            }
+            tts.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                override fun onStart(utteranceId: String?) = Unit
+                override fun onDone(utteranceId: String?) = finish(utteranceId, true)
+                @Deprecated("Platform callback")
+                override fun onError(utteranceId: String?) = finish(utteranceId, false)
+                override fun onError(utteranceId: String?, errorCode: Int) = finish(utteranceId, false)
+                override fun onStop(utteranceId: String?, interrupted: Boolean) = finish(utteranceId, false)
+            })
+            waiting.invokeOnCancellation {
+                if (Looper.myLooper() == Looper.getMainLooper()) tts.stop() else main.post { tts.stop() }
+            }
+            if (tts.speak(part, TextToSpeech.QUEUE_FLUSH, null, id) == TextToSpeech.ERROR) finish(id, false)
+        }
+}
+=== C:\Users\Asus\appcarinderia\CarinderiaCounter\app\src\main\java\ph\carinderia\counter\ui\theme\CounterTheme.kt ===
+package ph.carinderia.counter.ui.theme
+import androidx.compose.material3.*
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.graphics.Color
+
+val SidebarColor = Color(0xFF1C1E21)
+val PanelColor = Color(0xFF121212)
+val CardColor = Color(0xFF1E2024)
+val SelectionColor = Color(0xFF2C2E33)
+val UnreadBlue = Color(0xFF2E89FF)
+val SecondaryText = Color(0xFFBBC1CB)
+
+@Composable fun CounterTheme(content: @Composable () -> Unit) {
+    MaterialTheme(colorScheme = darkColorScheme(primary = Color(0xFF9AC6FF),
+        secondary = Color(0xFF95D1AE), surface = CardColor, background = PanelColor), content = content)
+}
+=== C:\Users\Asus\appcarinderia\CarinderiaCounter\app\src\main\java\ph\carinderia\counter\ui\ChannelLogos.kt ===
+package ph.carinderia.counter.ui
+import androidx.compose.foundation.Image
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.painterResource
+import ph.carinderia.counter.R
+import ph.carinderia.counter.data.MessageSource
+
+val MessageSource.label: String get() = if (this == MessageSource.SMS) "SMS" else "Messenger"
+
+@Composable fun ChannelLogo(source: MessageSource, modifier: Modifier = Modifier) {
+    val icon = if (source == MessageSource.SMS) R.drawable.ic_source_sms else R.drawable.ic_source_messenger
+    Image(painterResource(icon), source.label, modifier)
+}
+=== C:\Users\Asus\appcarinderia\CarinderiaCounter\app\src\main\java\ph\carinderia\counter\ui\OrderDashboard.kt ===
+package ph.carinderia.counter.ui
+
+import androidx.compose.foundation.*
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.*
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.*
+import ph.carinderia.counter.data.*
+import ph.carinderia.counter.ui.theme.*
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import java.util.Locale
+
+private val formatter = DateTimeFormatter.ofPattern("MMM d, yyyy Â· h:mm a", Locale.ENGLISH)
+    .withZone(ZoneId.of("Asia/Manila"))
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable fun OrderDashboard(order: OrderMessageEntity?, muted: Boolean, model: OrderViewModel, modifier: Modifier) {
+    var deleting by remember(order?.id) { mutableStateOf(false) }
+    BoxWithConstraints(modifier.fillMaxHeight().background(PanelColor).padding(10.dp)) {
+        if (order == null) {
+            Text("Select an order", Modifier.align(Alignment.Center), color = SecondaryText)
+            return@BoxWithConstraints
+        }
+        val large = maxWidth >= 350.dp
+        val height = maxHeight
+        val font = if (large) 32.sp else 28.sp
+        key(order.id) {
+            Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(order.senderName, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    ChannelLogo(order.source, Modifier.size(21.dp))
+                    Text(order.source.label)
+                    Text(formatter.format(Instant.ofEpochMilli(order.timestamp)), color = SecondaryText)
+                    Text(if (order.isTest) "Test Â· ${order.status.name}" else order.status.name,
+                        color = MaterialTheme.colorScheme.secondary)
+                }
+                OutlinedButton(onClick = { model.replay(order.id) }, enabled = !muted) { Text("Replay Voice") }
+                Card(colors = CardDefaults.cardColors(containerColor = CardColor), shape = RoundedCornerShape(16.dp)) {
+                    Box(Modifier.fillMaxWidth().heightIn(min = (height * 0.30f).coerceAtLeast(84.dp),
+                        max = (height * 0.56f).coerceAtLeast(100.dp)).verticalScroll(rememberScrollState()).padding(14.dp),
+                        contentAlignment = Alignment.Center) {
+                        Text(order.messageText, color = Color.White, fontSize = font, lineHeight = if (large) 39.sp else 35.sp,
+                            textAlign = TextAlign.Center)
+                    }
+                }
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Button(onClick = { model.advance(order, OrderStatus.PREPARING) }, enabled = order.status == OrderStatus.NEW) { Text("Preparing") }
+                    Button(onClick = { model.advance(order, OrderStatus.DONE) }, enabled = order.status != OrderStatus.DONE) { Text("Done") }
+                    TextButton(onClick = { deleting = true }) { Text("Delete", color = MaterialTheme.colorScheme.error) }
+                }
+            }
+        }
+        if (deleting) AlertDialog(onDismissRequest = { deleting = false }, title = { Text("Delete this order?") },
+            text = { Text("This removes the order from ${order.senderName} and its queued voice alert.") },
+            confirmButton = { TextButton(onClick = { deleting = false; model.delete(order.id) }) { Text("Delete") } },
+            dismissButton = { TextButton(onClick = { deleting = false }) { Text("Cancel") } })
+    }
+}
+=== C:\Users\Asus\appcarinderia\CarinderiaCounter\app\src\main\java\ph\carinderia\counter\ui\OrderDashboardScreen.kt ===
+package ph.carinderia.counter.ui
+
+import androidx.compose.foundation.*
+import androidx.compose.foundation.layout.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.*
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import ph.carinderia.counter.ui.theme.*
+
+@Composable fun OrderDashboardScreen(model: OrderViewModel) {
+    val ctx = LocalContext.current
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    var status by remember { mutableStateOf(SetupStatus.read(ctx)) }
+    var setup by rememberSaveable { mutableStateOf(false) }
+    DisposableEffect(lifecycle, ctx) {
+        val watcher = LifecycleEventObserver { _, event -> if (event == Lifecycle.Event.ON_RESUME) status = SetupStatus.read(ctx) }
+        lifecycle.addObserver(watcher)
+        onDispose { lifecycle.removeObserver(watcher) }
+    }
+    val items by model.orders.collectAsStateWithLifecycle()
+    val selection by model.selectedId.collectAsStateWithLifecycle()
+    val detail by model.detail.collectAsStateWithLifecycle()
+    val muted by model.muted.collectAsStateWithLifecycle()
+    val connected by model.connected.collectAsStateWithLifecycle()
+    val voiceIssue by model.speechIssue.collectAsStateWithLifecycle()
+    val captureIssue by model.captureIssue.collectAsStateWithLifecycle()
+    Surface(color = PanelColor) {
+        Column(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)) {
+            Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 8.dp),
+                verticalAlignment = Alignment.CenterVertically) {
+                TextButton(onClick = { setup = true }) { Text(if (status.sms && connected) "Setup" else "Finish setup") }
+                TextButton(onClick = { model.setMuted(!muted) }) { Text(if (muted) "Unmute" else "Mute") }
+                TextButton(onClick = model::testOrder) { Text("Test Order") }
+            }
+            val issue = voiceIssue ?: captureIssue ?: when {
+                !status.sms && !connected -> "Enable SMS and Messenger capture"
+                !status.sms -> "SMS permission needed"
+                !connected -> "Messenger listener disconnected"
+                else -> null
+            }
+            if (issue != null) Text(issue, Modifier.fillMaxWidth().background(SelectionColor)
+                .clickable { setup = true }.padding(horizontal = 12.dp, vertical = 4.dp), color = MaterialTheme.colorScheme.primary)
+            Row(Modifier.fillMaxSize()) {
+                OrderSidebar(items, selection, model::select, Modifier.weight(0.36f))
+                OrderDashboard(detail?.takeIf { it.id == selection }, muted, model, Modifier.weight(0.64f))
+            }
+        }
+    }
+    if (setup) SetupScreen(status, connected, { status = SetupStatus.read(ctx) }, { setup = false })
+}
+=== C:\Users\Asus\appcarinderia\CarinderiaCounter\app\src\main\java\ph\carinderia\counter\ui\OrderSidebar.kt ===
+package ph.carinderia.counter.ui
+import androidx.compose.foundation.*
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.*
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.*
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.*
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.*
+import kotlinx.coroutines.delay
+import ph.carinderia.counter.data.*
+import ph.carinderia.counter.ui.theme.*
+
+@Composable fun OrderSidebar(items: List<OrderListItem>, selected: Long?, select: (Long)->Unit, modifier: Modifier) {
+    val now by produceState(System.currentTimeMillis()) {
+        while (true) { value = System.currentTimeMillis(); delay(15000) }
+    }
+    Column(modifier.fillMaxHeight().background(SidebarColor).padding(horizontal = 4.dp)) {
+        Text("Orders", Modifier.padding(horizontal = 12.dp, vertical = 10.dp), color = Color.White,
+            style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+        LazyColumn(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            items(items, key = { it.id }) { order ->
+                val age = ((now - order.timestamp) / 60000).coerceAtLeast(0)
+                val time = when { age == 0L -> "now"; age < 60 -> "${age}m"; age < 1440 -> "${age / 60}h"; else -> "${age / 1440}d" }
+                BoxWithConstraints(Modifier.fillMaxWidth().clip(RoundedCornerShape(20.dp))
+                    .background(if (selected == order.id) SelectionColor else Color.Transparent)
+                    .clickable { select(order.id) }.padding(horizontal = 6.dp, vertical = 10.dp)) {
+                    val compact = maxWidth < 170.dp
+                    val avatarSize = if (compact) 32.dp else 46.dp
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Box(Modifier.size(avatarSize)) {
+                            Box(Modifier.fillMaxSize().background(Color(0xFF445872), CircleShape), contentAlignment = Alignment.Center) {
+                                val initials = order.senderName.split(' ').filter(String::isNotBlank).take(2)
+                                    .joinToString("") { it.take(1).uppercase() }
+                                Text(initials, color = Color.White, fontWeight = FontWeight.Bold)
+                            }
+                            ChannelLogo(order.source, Modifier.align(Alignment.BottomEnd).size(if (compact) 16.dp else 20.dp)
+                                .background(SidebarColor, CircleShape).padding(1.dp))
+                        }
+                        Spacer(Modifier.width(if (compact) 4.dp else 9.dp))
+                        Column(Modifier.weight(1f)) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(order.senderName, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                    fontWeight = FontWeight.Bold, color = Color.White)
+                                if (!order.isRead) Box(Modifier.size(8.dp).background(UnreadBlue, CircleShape)
+                                    .semantics { contentDescription = "Unread" })
+                            }
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(order.preview.replace('\n', ' '), Modifier.weight(1f), color = SecondaryText,
+                                    maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall)
+                                Text(" Â· $time", color = SecondaryText, maxLines = 1, style = MaterialTheme.typography.labelSmall)
+                            }
+                            if (order.isTest) Text("Test order", color = MaterialTheme.colorScheme.secondary, fontSize = 11.sp)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+=== C:\Users\Asus\appcarinderia\CarinderiaCounter\app\src\main\java\ph\carinderia\counter\ui\OrderViewModel.kt ===
+package ph.carinderia.counter.ui
+
+import android.app.Application
+import androidx.lifecycle.*
+import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.*
+import ph.carinderia.counter.CounterApplication
+import ph.carinderia.counter.data.*
+
+@OptIn(ExperimentalCoroutinesApi::class)
+class OrderViewModel(application: Application, private val saved: SavedStateHandle) : AndroidViewModel(application) {
+    private val app = application as CounterApplication
+    private val repo = app.repository
+    val orders = repo.orders.observeNewestFirst().stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    val selectedId = saved.getStateFlow<Long?>("selection", null)
+    val detail = selectedId.flatMapLatest { id ->
+        if (id == null) flowOf(null) else repo.orders.observeById(id)
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
+    val muted = repo.settings.observeMuted().stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), false)
+    val speechIssue = app.speech.issue
+    val captureIssue = app.captureIssue
+    val connected = app.listenerConnected
+
+    private fun change(action: suspend () -> Unit) {
+        viewModelScope.launch {
+            try { action() }
+            catch (e: CancellationException) { throw e }
+            catch (_: Exception) { captureIssue.value = "Could not save the change. Check available storage and try again." }
+        }
+    }
+    fun select(id: Long) { saved["selection"] = id; change { repo.orders.markRead(id) } }
+    fun setMuted(value: Boolean) = change { repo.setMuted(value) }
+    fun replay(id: Long) = change { repo.replay(id) }
+    fun advance(order: OrderMessageEntity, next: OrderStatus) = change { repo.advance(order, next) }
+    fun delete(id: Long) = change {
+        repo.orders.deleteById(id)
+        if (selectedId.value == id) saved.set<Long?>("selection", null)
+    }
+    fun testOrder() = change { repo.testOrder() }
+}
+=== C:\Users\Asus\appcarinderia\CarinderiaCounter\app\src\main\java\ph\carinderia\counter\ui\SetupScreen.kt ===
+package ph.carinderia.counter.ui
+
+import android.Manifest
+import android.content.Intent
+import android.net.Uri
+import android.provider.Settings
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.*
+import androidx.compose.foundation.layout.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.dp
+
+@Composable fun SetupScreen(status: SetupStatus, connected: Boolean, refresh: () -> Unit, dismiss: () -> Unit) {
+    val ctx = LocalContext.current
+    var warning by remember { mutableStateOf<String?>(null) }
+    val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { refresh() }
+    fun open(intent: Intent) {
+        try { ctx.startActivity(intent) }
+        catch (_: RuntimeException) { warning = "Open this setting manually in Android Settings." }
+    }
+    AlertDialog(onDismissRequest = dismiss, title = { Text("Counter setup") }, text = {
+        Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text("SIM SMS Â· " + if (status.sms) "Allowed" else "Permission needed")
+            Text("Use the shop SIM. If Android blocks SMS access, check that the installer can grant restricted SMS permission.")
+            TextButton(onClick = { permission.launch(Manifest.permission.RECEIVE_SMS) }) { Text("Allow incoming SMS") }
+            Text("Contacts Â· " + if (status.contacts) "Allowed" else "Numbers shown")
+            TextButton(onClick = { permission.launch(Manifest.permission.READ_CONTACTS) }) { Text("Allow contact names") }
+            Text("Messenger Â· " + when { connected -> "Connected"; status.listener -> "Waiting for connection"; else -> "Access needed" })
+            Text("Enable Carinderia order capture in Notification access. Turn on Messenger notifications and message previews. For a trusted sideload, Android may require Allow restricted settings in App info.")
+            TextButton(onClick = { open(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)) }) { Text("Notification access") }
+            Text("Battery Â· " + if (status.exempt) "Exempt" else "Optimized")
+            Text("Find Carinderia Counter in battery settings and choose Unrestricted or Donâ€™t optimize for counter use.")
+            TextButton(onClick = { open(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)) }) { Text("Battery settings") }
+            Text("Voice Â· Install Filipino offline speech data. Use Test Order in airplane mode to check playback.")
+            TextButton(onClick = { open(Intent("com.android.settings.TTS_SETTINGS")) }) { Text("Text-to-speech settings") }
+            Text("After reboot, unlock the phone and open the counter. Send one real SMS and one real Messenger message to confirm both channels.")
+            TextButton(onClick = { open(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${ctx.packageName}"))) }) { Text("App info") }
+            warning?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+        }
+    }, confirmButton = { TextButton(onClick = dismiss) { Text("Back to orders") } })
+}
+=== C:\Users\Asus\appcarinderia\CarinderiaCounter\app\src\main\java\ph\carinderia\counter\ui\SetupStatus.kt ===
+package ph.carinderia.counter.ui
+
+import android.Manifest
+import android.app.NotificationManager
+import android.content.ComponentName
+import android.content.Context
+import android.content.pm.PackageManager
+import android.os.PowerManager
+import ph.carinderia.counter.capture.MessengerNotificationListener
+
+data class SetupStatus(val sms: Boolean, val contacts: Boolean, val listener: Boolean, val exempt: Boolean) {
+    companion object {
+        fun read(ctx: Context): SetupStatus {
+            fun granted(p: String) = ctx.checkSelfPermission(p) == PackageManager.PERMISSION_GRANTED
+            val access = ctx.getSystemService(NotificationManager::class.java)
+                .isNotificationListenerAccessGranted(ComponentName(ctx, MessengerNotificationListener::class.java))
+            return SetupStatus(granted(Manifest.permission.RECEIVE_SMS), granted(Manifest.permission.READ_CONTACTS),
+                access, ctx.getSystemService(PowerManager::class.java).isIgnoringBatteryOptimizations(ctx.packageName))
+        }
+    }
+}
+=== C:\Users\Asus\appcarinderia\CarinderiaCounter\app\src\main\java\ph\carinderia\counter\CounterApplication.kt ===
+package ph.carinderia.counter
+
+import android.app.Application
+import androidx.room.Room
+import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.MutableStateFlow
+import ph.carinderia.counter.data.*
+import ph.carinderia.counter.speech.OrderTtsManager
+
+class CounterApplication : Application() {
+    val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    val listenerConnected = MutableStateFlow(false)
+    val captureIssue = MutableStateFlow<String?>(null)
+    val repository by lazy {
+        OrderRepository(Room.databaseBuilder(this, AppDatabase::class.java, "counter.db").build())
+    }
+    lateinit var speech: OrderTtsManager
+        private set
+
+    override fun onCreate() {
+        super.onCreate()
+        speech = OrderTtsManager(this, repository)
+        speech.start(scope)
+    }
+}
+=== C:\Users\Asus\appcarinderia\CarinderiaCounter\app\src\main\java\ph\carinderia\counter\MainActivity.kt ===
+package ph.carinderia.counter
+import android.os.Bundle
+import android.view.WindowManager
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.lifecycle.viewmodel.compose.viewModel
+import ph.carinderia.counter.ui.OrderDashboardScreen
+import ph.carinderia.counter.ui.theme.CounterTheme
+
+class MainActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        setContent { CounterTheme { OrderDashboardScreen(viewModel()) } }
+    }
+}
+=== C:\Users\Asus\appcarinderia\CarinderiaCounter\app\src\main\res\drawable\ic_launcher.xml ===
+<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="48dp" android:height="48dp" android:viewportWidth="48" android:viewportHeight="48">
+    <path android:fillColor="#1C1E21" android:pathData="M0,0h48v48H0z"/>
+    <path android:fillColor="#A0D6B5" android:pathData="M7,24h34c-1,9 -7,15 -17,15S8,33 7,24zM18,40h12v2H18z"/>
+    <path android:fillColor="#FFDBA0" android:pathData="M17,8h3v10h-3zM24,5h3v13h-3zM31,10h3v8h-3z"/>
+</vector>
+=== C:\Users\Asus\appcarinderia\CarinderiaCounter\app\src\main\res\drawable\ic_source_messenger.xml ===
+<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="24dp" android:height="24dp" android:viewportWidth="24" android:viewportHeight="24">
+    <path android:fillColor="#367DFF" android:pathData="M12,1C5.8,1 1,5.5 1,11.2c0,3.1 1.4,5.8 4,7.7V23l4.3,-2.2c0.9,0.2 1.8,0.3 2.7,0.3 6.2,0 11,-4.4 11,-9.9S18.2,1 12,1z"/>
+    <path android:fillColor="#FFFFFF" android:pathData="M4.8,14.2l6,-6.5 3.2,2.6 5.3,-3.4 -6.1,6.7 -3.2,-2.6z"/>
+</vector>
+=== C:\Users\Asus\appcarinderia\CarinderiaCounter\app\src\main\res\drawable\ic_source_sms.xml ===
+<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="24dp" android:height="24dp" android:viewportWidth="24" android:viewportHeight="24">
+    <path android:fillColor="#25865B" android:pathData="M5,2h14a3,3 0,0 1,3 3v12a3,3 0,0 1,-3 3H9l-6,3v-4a3,3 0,0 1,-1 -2V5a3,3 0,0 1,3 -3z"/>
+    <path android:fillColor="#FFFFFF" android:pathData="M6,7h12v2H6zM6,12h9v2H6z"/>
+</vector>
+=== C:\Users\Asus\appcarinderia\CarinderiaCounter\app\src\main\res\values\strings.xml ===
+<resources><string name="app_name">Carinderia Counter</string><string name="listener_label">Carinderia order capture</string></resources>
+=== C:\Users\Asus\appcarinderia\CarinderiaCounter\app\src\main\res\values\themes.xml ===
+<resources><style name="Theme.Counter" parent="android:style/Theme.Material.NoActionBar">
+    <item name="android:fontFamily">sans</item><item name="android:windowBackground">#121212</item>
+    <item name="android:colorAccent">#2E89FF</item>
+</style></resources>
+=== C:\Users\Asus\appcarinderia\CarinderiaCounter\app\src\main\AndroidManifest.xml ===
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-permission android:name="android.permission.RECEIVE_SMS"/>
+    <uses-permission android:name="android.permission.READ_CONTACTS"/>
+    <uses-feature android:name="android.hardware.telephony" android:required="false"/>
+    <queries><intent><action android:name="android.intent.action.TTS_SERVICE"/></intent></queries>
+    <application android:name=".CounterApplication" android:allowBackup="false"
+        android:label="@string/app_name" android:icon="@drawable/ic_launcher"
+        android:theme="@style/Theme.Counter" android:supportsRtl="true">
+        <activity android:name=".MainActivity" android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN"/>
+                <category android:name="android.intent.category.LAUNCHER"/>
+            </intent-filter>
+        </activity>
+        <receiver android:name=".capture.SmsReceiver" android:exported="true"
+            android:permission="android.permission.BROADCAST_SMS">
+            <intent-filter><action android:name="android.provider.Telephony.SMS_RECEIVED"/></intent-filter>
+        </receiver>
+        <service android:name=".capture.MessengerNotificationListener" android:exported="false"
+            android:label="@string/listener_label" android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+            <intent-filter><action android:name="android.service.notification.NotificationListenerService"/></intent-filter>
+        </service>
+    </application>
+</manifest>

@@ -1,0 +1,4 @@
+<resources><style name="Theme.Counter" parent="android:style/Theme.Material.NoActionBar">
+    <item name="android:fontFamily">sans</item><item name="android:windowBackground">#121212</item>
+    <item name="android:colorAccent">#2E89FF</item>
+</style></resources>
